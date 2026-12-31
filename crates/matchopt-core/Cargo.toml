@@ -1,0 +1,10 @@
+[package]
+name = "matchopt-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/deluair/matchopt-rs"
+
+[dependencies]
+highs = "2.4"
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }

@@ -1,0 +1,17 @@
+[package]
+name = "matchopt-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/deluair/matchopt-rs"
+
+[dependencies]
+matchopt-core = { path = "../matchopt-core" }
+
+[[bin]]
+name = "matchopt"
+path = "src/main.rs"
+
+[[bin]]
+name = "kernel"
+path = "../../benchmarks/kernel.rs"

@@ -67,30 +67,48 @@ pub fn audit(d: Design, t: &[usize], w: &[f64]) -> Result<Vec<Balance>> {
     if w.len() != d.n || w.iter().any(|v| !v.is_finite() || *v < 0.) {
         return Err("invalid weights");
     }
+    let mut normalized = vec![0.; d.n];
+    let mut weights = Vec::with_capacity(g.len());
+    for group in &g {
+        let scale = group.iter().map(|&i| w[i]).fold(0., f64::max);
+        if scale == 0. {
+            return Err("invalid arm mass");
+        }
+        weights.push(
+            group
+                .iter()
+                .map(|&i| {
+                    normalized[i] = w[i] / scale;
+                    normalized[i]
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
     let mut result = vec![];
     for j in 0..d.p {
         let mut stats = vec![];
-        for group in &g {
-            let mut x: Vec<_> = group.iter().map(|&i| d.row(i)[j]).collect();
-            let weights: Vec<_> = group.iter().map(|&i| w[i]).collect();
+        let origin = d.row(0)[j];
+        for (group, weights) in g.iter().zip(&weights) {
+            let mut x: Vec<_> = group.iter().map(|&i| d.row(i)[j] - origin).collect();
             let n = x.len() as f64;
             let center = x.iter().sum::<f64>() / n;
             for v in &mut x {
                 *v -= center
             }
             let var = x.iter().map(|v| v * v).sum::<f64>() / (n - 1.);
-            let [a, b, c, _] = moments(&x, &weights)?;
-            if a <= 0. || !a.is_finite() || !b.is_finite() {
-                return Err("invalid arm mass");
+            let [a, b, c, _] = moments(&x, weights)?;
+            if !c.is_finite() || var.is_infinite() {
+                return Err("balance overflow");
             }
             for v in &mut x {
                 *v -= c / a
             }
-            let ss = moments(&x, &weights)?[3];
+            let ss = moments(&x, weights)?[3];
             let weighted = if group.iter().filter(|&&i| w[i] > 0.).count() < 2 {
                 f64::NAN
             } else {
-                ss / (a - b / a)
+                let divisor = a - b / a;
+                if divisor > 0. { ss / divisor } else { f64::NAN }
             };
             stats.push((a, a * a / b, center + c / a, var, weighted));
         }
@@ -102,14 +120,26 @@ pub fn audit(d: Design, t: &[usize], w: &[f64]) -> Result<Vec<Balance>> {
                 let value = |i| d.row(i)[j];
                 ids.sort_unstable_by(|&i, &k| value(i).total_cmp(&value(k)));
                 let (mut i, mut count, mut diff, mut max, mut sum) = (0, 0, 0f64, 0f64, 0.);
+                let mut compensation = 0.;
                 while i < ids.len() {
                     let v = value(ids[i]);
                     while i < ids.len() && value(ids[i]) == v {
                         let k = ids[i];
-                        diff += if t[k] == hi { w[k] / a } else { -w[k] / b };
+                        let step = if t[k] == hi {
+                            normalized[k] / a
+                        } else {
+                            -normalized[k] / b
+                        };
+                        let v = step - compensation;
+                        let next = diff + v;
+                        compensation = (next - diff) - v;
+                        diff = next;
                         i += 1;
                     }
-                    max = max.max(diff.abs());
+                    if i == ids.len() {
+                        diff = 0.;
+                    }
+                    max = max.max(diff.abs()).min(1.);
                     sum += diff.abs();
                     count += 1;
                 }

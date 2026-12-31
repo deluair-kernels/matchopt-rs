@@ -1,10 +1,11 @@
 use super::*;
 pub(crate) fn distance(a: &[f64], b: &[f64]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y) * (x - y))
-        .sum::<f64>()
-        .sqrt()
+    let ss = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>();
+    if ss.is_normal() || (ss == 0. && a == b) {
+        ss.sqrt()
+    } else {
+        a.iter().zip(b).fold(0f64, |norm, (x, y)| norm.hypot(x - y))
+    }
 }
 /// Minimize energy distance to the pooled empirical distribution plus
 /// ridge * ||w||² for each arm. Each arm has mass one.
@@ -14,73 +15,95 @@ pub fn energy(d: Design, t: &[usize], ridge: f64, tol: f64, max_iter: usize) -> 
         return Err("invalid energy settings");
     }
     let mut w = vec![0.; d.n];
+    if d.p == 1 {
+        let mut order: Vec<_> = (0..d.n).collect();
+        order.sort_unstable_by(|&i, &j| d.x[i].total_cmp(&d.x[j]));
+        for mut g in groups {
+            g.sort_unstable_by(|&i, &j| d.x[i].total_cmp(&d.x[j]));
+            let mut support = vec![0];
+            for i in 1..g.len() {
+                if d.x[g[i]] != d.x[g[i - 1]] {
+                    support.push(i);
+                }
+            }
+            support.push(g.len());
+            let count = support.len() - 1;
+            let mut upper = vec![0.; count];
+            let mut cdf = vec![1.; count];
+            let mut k = 0;
+            // Minimize integrated squared CDF error with a first-difference
+            // penalty on masses, divided equally among tied observations.
+            for i in 0..count - 1 {
+                let left = d.x[g[support[i]]];
+                let right = d.x[g[support[i + 1]]];
+                let width = right - left;
+                while k < d.n && d.x[order[k]] <= left {
+                    k += 1;
+                }
+                let mut average = k as f64;
+                while k < d.n && d.x[order[k]] < right {
+                    average += (right - d.x[order[k]]) / width;
+                    k += 1;
+                }
+                average /= d.n as f64;
+                let a = ridge / (support[i + 1] - support[i]) as f64;
+                let b = ridge / (support[i + 2] - support[i + 1]) as f64;
+                let mut pivot = 2. * width + a + b;
+                let mut rhs = 2. * width * average;
+                if i > 0 {
+                    pivot -= a * upper[i - 1];
+                    rhs += a * cdf[i - 1];
+                }
+                if !pivot.is_finite() || pivot <= 0. {
+                    return Err("invalid energy pivot");
+                }
+                upper[i] = b / pivot;
+                cdf[i] = rhs / pivot;
+            }
+            for i in (0..count - 1).rev() {
+                cdf[i] += upper[i] * cdf[i + 1];
+            }
+            let mut prev = 0.;
+            for (i, &value) in cdf.iter().enumerate() {
+                if !value.is_finite() || value < prev - 1e-12 || value > 1. + 1e-12 {
+                    return Err("invalid energy CDF");
+                }
+                let next = value.clamp(prev, 1.);
+                let tied = &g[support[i]..support[i + 1]];
+                for &j in tied {
+                    w[j] = (next - prev) / tied.len() as f64;
+                }
+                prev = next;
+            }
+        }
+        return Ok(w);
+    }
     let mut grad = vec![0.; d.n];
     for g in &groups {
         for &i in g {
             w[i] = 1. / g.len() as f64;
-            grad[i] = ridge * w[i]
+            grad[i] = ridge * w[i];
         }
     }
-    if d.p == 1 {
-        // Prefix sums of signed masses evaluate the initial distance product.
-        let mut order: Vec<_> = (0..d.n).collect();
-        order.sort_unstable_by(|&i, &j| d.x[i].total_cmp(&d.x[j]));
-        if ridge == 0. {
-            // Energy in one dimension is twice integrated squared CDF error.
-            // The optimal CDF on each support interval is the pooled CDF's
-            // interval average. These averages are already monotone.
-            for mut g in groups {
-                g.sort_unstable_by(|&i, &j| d.x[i].total_cmp(&d.x[j]));
-                let (mut pos, mut k, mut previous) = (0, 0, 0.);
-                while pos < g.len() {
-                    let left = d.x[g[pos]];
-                    let mut end = pos + 1;
-                    while end < g.len() && d.x[g[end]] == left {
-                        end += 1;
-                    }
-                    let next = if end == g.len() {
-                        1.
-                    } else {
-                        let right = d.x[g[end]];
-                        while k < d.n && d.x[order[k]] <= left {
-                            k += 1
+    // Symmetric triangular sweep for smaller designs. Large designs split
+    // contiguous rows across workers, keeping the accumulation order fixed.
+    if d.n >= 2048 {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let block = d.n.div_ceil(threads);
+        let weights = &w;
+        std::thread::scope(|scope| {
+            for (part, chunk) in grad.chunks_mut(block).enumerate() {
+                scope.spawn(move || {
+                    for (offset, v) in chunk.iter_mut().enumerate() {
+                        let i = part * block + offset;
+                        for (j, row) in d.x.chunks_exact(d.p).enumerate() {
+                            *v += distance(d.row(i), row)
+                                * (1. / d.n as f64 - if t[i] == t[j] { weights[i] } else { 0. });
                         }
-                        let mut mass = k as f64;
-                        while k < d.n && d.x[order[k]] < right {
-                            mass += (right - d.x[order[k]]) / (right - left);
-                            k += 1;
-                        }
-                        mass / d.n as f64
-                    };
-                    if !next.is_finite() {
-                        return Err("energy overflow");
                     }
-                    for &i in &g[pos..end] {
-                        w[i] = (next - previous) / (end - pos) as f64;
-                    }
-                    previous = next;
-                    pos = end;
-                }
+                });
             }
-            return Ok(w);
-        }
-        for reverse in [false, true] {
-            if reverse {
-                order.reverse()
-            }
-            let mut accum = vec![(0., 0.); groups.len()];
-            let (mut mass, mut sum) = (0., 0.);
-            for &i in &order {
-                let x = d.x[i];
-                let (m, s) = &mut accum[t[i]];
-                grad[i] += if reverse { -1. } else { 1. }
-                    * ((mass * x - sum) / d.n as f64 - (*m * x - *s));
-                mass += 1.;
-                sum += x;
-                *m += w[i];
-                *s += w[i] * x;
-            }
-        }
+        });
     } else {
         for i in 0..d.n {
             for j in 0..i {

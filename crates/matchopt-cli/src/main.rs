@@ -1,5 +1,6 @@
+mod input;
 use matchopt_core::*;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 fn labels(v: &[f64]) -> Result<Vec<usize>> {
     v.iter()
         .map(|&x| {
@@ -21,11 +22,12 @@ fn numbers(s: &str) -> Result<Vec<f64>> {
         .collect()
 }
 fn run() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let input = input::Input::options()?;
+    let mut args = input.args.iter().cloned();
     let method = args.next().ok_or("see matchopt --help")?;
     if method == "--help" {
         println!(
-            "matchopt pair|full [euclidean|mahalanobis|propensity] [caliper]\nmatchopt cardinality tol,... | cem cuts;... | energy [ridge] | audit\nmatchopt cbps|continuous [exact|over]\nRead headerless treatment,x,... on stdin. Audit expects treatment,weight,x,... . Propensity or caliper expects treatment,score,x,... ."
+            "matchopt pair|full [euclidean|mahalanobis|propensity] [caliper]\nmatchopt cardinality tol,... | cem cuts;... | energy [ridge] | audit\nmatchopt cbps|continuous [exact|over] | genetic GENERATIONS:SEED\nmatchopt effect hc0|hc1|hc2|hc3|crv1|crv2|crv3|hac:L|bootstrap:B:SEED (treatment,weight,outcome)\nOptions: --input study.csv|study.json --columns t,x,... [--drop-missing] [--strata name] [--weights weights.csv] [--cluster name]\nRead headerless treatment,x,... on stdin. Audit expects treatment,weight,x,... . Propensity or caliper expects treatment,score,x,... ."
         );
         return Ok(());
     }
@@ -36,11 +38,21 @@ fn run() -> Result<()> {
     {
         return Err("unexpected argument");
     }
+    if input.stratum.is_some() && !flow
+        || input.cluster.is_some()
+            && !(method == "effect" && matches!(opt.as_deref(), Some("crv1" | "crv2" | "crv3")))
+    {
+        return Err("unexpected group option");
+    }
+    let table = input.read(&method)?;
     let scored = flow && (opt.as_deref() == Some("propensity") || second.is_some());
-    let offset = if scored || method == "audit" { 2 } else { 1 };
+    let offset = if scored || matches!(method.as_str(), "audit" | "effect") {
+        2
+    } else {
+        1
+    };
     let (mut y, mut x, mut aux, mut p) = (vec![], vec![], vec![], 0);
-    for line in io::stdin().lock().lines() {
-        let row = numbers(&line.map_err(|_| "input error")?)?;
+    for row in &table.rows {
         if row.len() <= offset || p != 0 && row.len() != p + offset {
             return Err("invalid row width");
         }
@@ -76,7 +88,7 @@ fn run() -> Result<()> {
                 &t,
                 metric,
                 Restrictions {
-                    strata: None,
+                    strata: input.stratum.as_ref().map(|_| table.group.as_slice()),
                     scores: scored.then_some((&aux, h)),
                 },
             )?;
@@ -91,9 +103,26 @@ fn run() -> Result<()> {
             )?;
             line!("treated,control,cost");
             for e in result {
-                line!("{},{},{}", e.treated, e.control, e.cost)
+                line!(
+                    "{},{},{}",
+                    table.ids[e.treated],
+                    table.ids[e.control],
+                    e.cost
+                )
             }
             vec![]
+        }
+        "genetic" => {
+            let (g, s) = param
+                .and_then(|v| v.split_once(':'))
+                .ok_or("expected generations:seed")?;
+            genetic(
+                d,
+                &t,
+                g.parse().map_err(|_| "invalid generations")?,
+                s.parse().map_err(|_| "invalid seed")?,
+            )?
+            .weights
         }
         "cardinality" => {
             let mut w = vec![0.; d.rows()];
@@ -134,6 +163,37 @@ fn run() -> Result<()> {
             )?
             .weights
         }
+        "effect" => {
+            if p != 1 {
+                return Err("expected one outcome");
+            }
+            let fields = param.unwrap_or("hc3").split(':').collect::<Vec<_>>();
+            let mode = match fields.as_slice() {
+                ["hc0"] => Variance::Hc0,
+                ["hc1"] => Variance::Hc1,
+                ["hc2"] => Variance::Hc2,
+                ["hc3"] => Variance::Hc3,
+                ["crv1"] => Variance::Crv1(&table.group),
+                ["crv2"] => Variance::Crv2(&table.group),
+                ["crv3"] => Variance::Crv3(&table.group),
+                ["hac", l] => Variance::Hac(l.parse().map_err(|_| "invalid lag")?),
+                ["bootstrap", b, seed] => Variance::Bootstrap {
+                    draws: b.parse().map_err(|_| "invalid draws")?,
+                    seed: seed.parse().map_err(|_| "invalid seed")?,
+                },
+                _ => return Err("invalid variance method"),
+            };
+            let result = contrast(&x, &t, &aux, mode)?;
+            line!("mean_control,mean_treated,difference,se");
+            line!(
+                "{},{},{},{}",
+                result.means[0],
+                result.means[1],
+                result.difference,
+                result.se
+            );
+            vec![]
+        }
         "audit" => {
             let stats = audit(d, &t, &aux)?;
             line!(
@@ -159,9 +219,16 @@ fn run() -> Result<()> {
         _ => return Err("unknown method"),
     };
     if !w.is_empty() {
-        line!("weight");
-        for a in w {
-            line!("{a}")
+        if input.file.is_some() || input.drop_missing {
+            line!("row,weight");
+            for (i, a) in table.ids.iter().zip(w) {
+                line!("{i},{a}");
+            }
+        } else {
+            line!("weight");
+            for a in w {
+                line!("{a}")
+            }
         }
     }
     out.flush().map_err(|_| "output error")

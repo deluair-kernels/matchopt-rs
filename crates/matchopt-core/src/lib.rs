@@ -3,10 +3,12 @@
 mod audit;
 mod cbps;
 mod energy;
+mod inference;
 mod matching;
 pub use audit::*;
 pub use cbps::*;
 pub use energy::*;
+pub use inference::*;
 pub use matching::*;
 pub type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Clone, Copy, Debug)]

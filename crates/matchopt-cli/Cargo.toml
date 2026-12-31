@@ -6,7 +6,9 @@ license = "MIT"
 repository = "https://github.com/deluair/matchopt-rs"
 
 [dependencies]
+csv = "1.4.0"
 matchopt-core = { path = "../matchopt-core" }
+serde_json = "1.0.158"
 
 [[bin]]
 name = "matchopt"

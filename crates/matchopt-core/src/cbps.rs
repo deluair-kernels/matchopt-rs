@@ -11,6 +11,8 @@ pub enum Treatment<'a> {
 }
 #[derive(Debug)]
 pub struct Fit {
+    /// Original zero-based covariate indices retained after pivoting.
+    pub columns: Vec<usize>,
     pub coefficients: Vec<f64>,
     pub weights: Vec<f64>,
     pub moments: Vec<f64>,
@@ -29,23 +31,30 @@ impl Model<'_> {
         &self,
         b: &VecD<f64>,
         m: usize,
+        mut derivative: Option<&mut Mat<f64>>,
         mut cov: Option<&mut Mat<f64>>,
         mut weights: Option<&mut [f64]>,
     ) -> Result<VecD<f64>> {
         let mut mean = VecD::zeros(m);
         let mut row = VecD::zeros(m);
+        let mut correction = VecD::<f64>::zeros(m);
         let mut prob = vec![0.; self.k];
         for (i, x) in self.x.chunks_exact(self.p).enumerate() {
             let dot = |coef: &[f64]| x.iter().zip(coef).map(|(v, c)| v * c).sum::<f64>();
             let weight = match self.t {
                 Treatment::Discrete(t) => {
                     let a = t[i];
-                    let mut total = 1.;
+                    let mut largest = 0f64;
                     for (j, v) in prob.iter_mut().enumerate().skip(1) {
-                        *v = dot(&b.as_slice()[(j - 1) * self.p..]).exp();
-                        total += *v
+                        *v = dot(&b.as_slice()[(j - 1) * self.p..]);
+                        largest = largest.max(*v)
                     }
-                    prob[0] = 1.;
+                    prob[0] = 0.;
+                    let mut total = 0.;
+                    for v in &mut prob {
+                        *v = (*v - largest).exp();
+                        total += *v;
+                    }
                     for v in &mut prob {
                         *v /= total;
                         if !v.is_finite() || *v < 1e-14 {
@@ -69,6 +78,22 @@ impl Model<'_> {
                             }
                         }
                     }
+                    if let Some(ref mut jac) = derivative {
+                        for (h, &ph) in prob.iter().enumerate().skip(1) {
+                            for (l, &xl) in x.iter().enumerate() {
+                                let col = (h - 1) * self.p + l;
+                                let scale = xl * (ph - f64::from(a == h));
+                                for r in 0..self.q {
+                                    jac[(r, col)] += row[r] * scale;
+                                    if m > self.q {
+                                        let j = r / self.p + 1;
+                                        jac[(self.q + r, col)] +=
+                                            xl * x[r % self.p] * prob[j] * (ph - f64::from(j == h));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     w
                 }
                 Treatment::Continuous(t) => {
@@ -88,13 +113,35 @@ impl Model<'_> {
                             row[self.q + j - 1] = r * x[j]
                         }
                     }
+                    if let Some(ref mut jac) = derivative {
+                        for (l, &xl) in x.iter().enumerate() {
+                            let scale = -xl * z * (-log_sd).exp();
+                            jac[(0, l)] -= xl;
+                            jac[(self.p, l)] += 2. * scale;
+                            for j in 1..self.p {
+                                jac[(j, l)] += row[j] * scale;
+                                if m > self.q {
+                                    jac[(self.q + j - 1, l)] -= xl * x[j];
+                                }
+                            }
+                        }
+                        for j in 1..self.p {
+                            jac[(j, self.p)] += row[j] * (1. - z * z);
+                        }
+                        jac[(self.p, self.p)] -= 2. * z * z;
+                    }
                     w
                 }
             };
             if let Some(ref mut out) = weights {
                 out[i] = weight
             }
-            mean += &row;
+            for l in 0..m {
+                let v = row[l] - correction[l];
+                let next = mean[l] + v;
+                correction[l] = (next - mean[l]) - v;
+                mean[l] = next;
+            }
             if let Some(ref mut a) = cov {
                 a.ger(1. / self.n as f64, &row, &row, 1.);
             }
@@ -103,52 +150,104 @@ impl Model<'_> {
         if !mean.iter().all(|v: &f64| v.is_finite()) {
             return Err("nonfinite moments");
         }
+        if let Some(jac) = derivative {
+            *jac /= self.n as f64;
+            if !jac.iter().all(|v| v.is_finite()) {
+                return Err("nonfinite Jacobian");
+            }
+        }
         Ok(mean)
     }
+    fn refine(
+        &self,
+        m: usize,
+        w: &Mat<f64>,
+        b: &mut VecD<f64>,
+        gradient: &VecD<f64>,
+        loss: f64,
+    ) -> Result<bool> {
+        let score = |coef: &VecD<f64>| -> Result<_> {
+            let mut jac = Mat::zeros(m, self.q);
+            let r = w * self.evaluate(coef, m, Some(&mut jac), None, None)?;
+            Ok(((w * jac).transpose() * &r, r.norm_squared()))
+        };
+        let mut curvature = Mat::zeros(self.q, self.q);
+        let mut trial = b.clone();
+        for l in 0..self.q {
+            let h = 1e-5 * (1. + b[l].abs());
+            trial[l] = b[l] + h;
+            let Ok((plus, _)) = score(&trial) else {
+                return Ok(false);
+            };
+            trial[l] = b[l] - h;
+            let Ok((minus, _)) = score(&trial) else {
+                return Ok(false);
+            };
+            trial[l] = b[l];
+            curvature.set_column(l, &((plus - minus) / (2. * h)));
+        }
+        if let Some(chol) = curvature.cholesky() {
+            let next = &*b - chol.solve(gradient);
+            if let Ok((g, v)) = score(&next)
+                && v <= loss + 1e-13 * (1. + loss)
+                && g.amax() < gradient.amax()
+            {
+                *b = next;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn fit(&self, m: usize, w: &Mat<f64>, b: &mut VecD<f64>) -> Result<usize> {
-        let eval = |b: &VecD<f64>| self.evaluate(b, m, None, None);
         let mut lambda = 1e-6;
         let mut jac = Mat::zeros(m, self.q);
+        let mut system = Mat::zeros(m + self.q, self.q);
+        let mut rhs = VecD::zeros(m + self.q);
         for it in 0..200 {
-            let g = eval(b)?;
-            if g.amax() < 1e-9 {
+            jac.fill(0.);
+            let g = self.evaluate(b, m, Some(&mut jac), None, None)?;
+            if g.amax() < 1e-12 {
                 return Ok(it);
             }
-            let loss = g.dot(&(w * &g));
-            for j in 0..self.q {
-                let mut trial = b.clone();
-                let h = 1e-5 * (1. + trial[j].abs());
-                trial[j] += h;
-                let plus = eval(&trial)?;
-                trial[j] -= 2. * h;
-                jac.set_column(j, &((plus - eval(&trial)?) / (2. * h)));
+            let residual = w * g;
+            let loss = residual.norm_squared();
+            let j = w * &jac;
+            if m > self.q {
+                let gradient = j.transpose() * &residual;
+                if gradient.amax() < 1e-13 * (1. + loss) {
+                    return Ok(it);
+                }
+                // Near a nonzero minimum, loss differences vanish before the
+                // score does. Refine the stationary point using its curvature.
+                if gradient.amax() < 1e-6 && self.refine(m, w, b, &gradient, loss)? {
+                    continue;
+                }
             }
-            let jt = jac.transpose() * w;
-            let grad = &jt * &g;
-            if m > self.q && grad.amax() < 1e-8 * (1. + loss) {
-                return Ok(it);
-            }
-            let hess = jt * &jac;
+            system.rows_mut(0, m).copy_from(&j);
+            rhs.rows_mut(0, m).copy_from(&residual);
             let mut accepted = false;
             for _ in 0..20 {
-                let mut h = hess.clone();
-                for j in 0..self.q {
-                    h[(j, j)] += lambda * (1. + hess[(j, j)])
+                for l in 0..self.q {
+                    system[(m + l, l)] = (lambda * (1. + j.column(l).norm_squared())).sqrt();
                 }
-                if let Some(step) = h.lu().solve(&grad) {
-                    let trial = &*b - step;
-                    if let Ok(v) = eval(&trial)
-                        && v.dot(&(w * &v)) < loss
-                    {
-                        *b = trial;
-                        lambda = (lambda * 0.25).max(1e-12);
-                        accepted = true;
-                        break;
-                    }
+                let svd = system.clone().svd(true, true);
+                let cutoff = svd.singular_values.max() * f64::EPSILON;
+                let step = svd.solve(&rhs, cutoff)?;
+                let trial = &*b - step;
+                if let Ok(v) = self.evaluate(&trial, m, None, None, None)
+                    && (w * v).norm_squared() < loss
+                {
+                    *b = trial;
+                    lambda = (lambda * 0.25).max(1e-14);
+                    accepted = true;
+                    break;
                 }
                 lambda *= 10.;
             }
             if !accepted {
+                if m > self.q && (j.transpose() * &residual).amax() < 1e-8 * (1. + loss) {
+                    return Ok(it);
+                }
                 break;
             }
         }
@@ -158,24 +257,53 @@ impl Model<'_> {
 /// ATE inverse probabilities or stabilized Gaussian density ratios.
 /// Parameters refer to standardized inputs with an intercept first.
 pub fn cbps(d: Design, t: Treatment, id: Identification) -> Result<Fit> {
-    let standardize = |v: &mut [f64]| -> Result<()> {
+    let standardize = |v: &mut [f64]| -> Result<bool> {
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err("invalid scale");
+        }
+        let scale = v.iter().map(|x| x.abs()).fold(0., f64::max);
+        if scale > 0. && !(1e-100..=1e100).contains(&scale) {
+            for x in &mut *v {
+                *x /= scale;
+            }
+        }
+        let origin = v[0];
+        for x in &mut *v {
+            *x -= origin;
+        }
         let mean = v.iter().sum::<f64>() / v.len() as f64;
         let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
-        if sd == 0. || !sd.is_finite() {
-            return Err("constant or invalid column");
+        if !sd.is_finite() {
+            return Err("invalid scale");
+        }
+        if sd == 0. {
+            return Ok(false);
         }
         for x in v {
-            *x = (*x - mean) / sd
+            *x = (*x - mean) / sd;
         }
-        Ok(())
+        Ok(true)
     };
-    let p = d.p + 1;
+    let mut scaled = Mat::from_row_slice(d.n, d.p, d.x);
+    for mut col in scaled.column_iter_mut() {
+        standardize(col.as_mut_slice())?;
+    }
+    let qr = scaled.clone().col_piv_qr();
+    let mut order = VecD::from_iterator(d.p, 0..d.p);
+    qr.p().permute_rows(&mut order);
+    let diag = qr.r().diagonal();
+    let cutoff = 1e-12 * diag.amax();
+    let mut columns: Vec<_> = order
+        .iter()
+        .zip(diag.iter())
+        .filter_map(|(&j, &v)| (v.abs() > cutoff).then_some(j))
+        .collect();
+    columns.sort_unstable();
+    let p = columns.len() + 1;
     let mut x = vec![1.; d.n * p];
-    for j in 0..d.p {
-        let mut v: Vec<_> = (0..d.n).map(|i| d.row(i)[j]).collect();
-        standardize(&mut v)?;
-        for (i, a) in v.into_iter().enumerate() {
-            x[i * p + j + 1] = a
+    for (i, row) in x.chunks_exact_mut(p).enumerate() {
+        for (dest, &j) in row[1..].iter_mut().zip(&columns) {
+            *dest = scaled[(i, j)];
         }
     }
     let mut y;
@@ -189,7 +317,9 @@ pub fn cbps(d: Design, t: Treatment, id: Identification) -> Result<Fit> {
                 return Err("invalid exposure length");
             }
             y = a.to_vec();
-            standardize(&mut y)?;
+            if !standardize(&mut y)? {
+                return Err("constant exposure");
+            }
             (0, p + 1, p - 1, Treatment::Continuous(&y))
         }
     };
@@ -211,19 +341,28 @@ pub fn cbps(d: Design, t: Treatment, id: Identification) -> Result<Fit> {
     };
     let mut b = VecD::zeros(q);
     let mut iterations = model.fit(m, &Mat::identity(m, m), &mut b)?;
-    if id == Identification::Over {
+    if id == Identification::Over && m > q {
         let mut cov = Mat::zeros(m, m);
-        model.evaluate(&b, m, Some(&mut cov), None)?;
+        model.evaluate(&b, m, None, Some(&mut cov), None)?;
         let ridge = 1e-8 * cov.trace() / m as f64;
         for j in 0..m {
             cov[(j, j)] += ridge
         }
-        let w = cov.try_inverse().ok_or("singular GMM weighting matrix")?;
+        if !cov.iter().all(|v| v.is_finite()) {
+            return Err("invalid GMM covariance");
+        }
+        let w = cov
+            .cholesky()
+            .ok_or("singular GMM weighting matrix")?
+            .l()
+            .solve_lower_triangular(&Mat::identity(m, m))
+            .ok_or("invalid GMM factor")?;
         iterations += model.fit(m, &w, &mut b)?;
     }
     let mut weights = vec![0.; d.n];
-    let g = model.evaluate(&b, m, None, Some(&mut weights))?;
+    let g = model.evaluate(&b, m, None, None, Some(&mut weights))?;
     Ok(Fit {
+        columns,
         coefficients: b.as_slice().to_vec(),
         weights,
         moments: g.as_slice().to_vec(),
